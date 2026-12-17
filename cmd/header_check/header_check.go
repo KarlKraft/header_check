@@ -3,7 +3,7 @@
 //  header_check
 //
 //  Created by Karl Kraft on 12/29/2022
-//  Copyright 2022-2023 Karl Kraft. All rights reserved.
+//  Copyright 2022-2026 Karl Kraft. All rights reserved
 //
 
 package main
@@ -12,49 +12,74 @@ import (
 	"bufio"
 	"flag"
 	"fmt"
-	"github.com/go-git/go-git/v5"
-	log "github.com/sirupsen/logrus"
 	"io"
 	"os"
 	"path"
 	"regexp"
 	"strings"
 	"time"
+
+	mapset "github.com/deckarep/golang-set/v2"
+	"github.com/go-git/go-git/v5"
+	log "github.com/sirupsen/logrus"
 )
 
-func allowedTargetNames(filePath string) []string {
-	cwd, _ := os.Getwd()
-	parent := path.Dir(filePath)
-	gitCheck := parent + "/.git"
-	if _, err := os.Stat(gitCheck); err == nil {
-		a := []string{path.Base(parent)}
-		r, err := git.PlainOpen(parent)
-		if err != nil {
-			log.Errorf("Could not open local git respository")
-			return a
-		}
-		c, err := r.Config()
-		if c.Remotes != nil && c.Remotes["origin"] != nil {
-			for _, urlString := range c.Remotes["origin"].URLs {
-				split := strings.Split(urlString, "/")
-				lastPath := split[len(split)-1]
-				if strings.HasSuffix(lastPath, ".git") {
-					lastPath = lastPath[0 : len(lastPath)-4]
-				}
-				return append(a, lastPath)
-			}
-		}
-		return a
-	}
-	if parent == cwd || parent == "." {
-		a := []string{path.Base(cwd)}
-		return a
-	}
-	a := []string{path.Base(parent)}
-	return append(a, allowedTargetNames(parent)...)
+type FlagStringSlice []string
+
+func (s *FlagStringSlice) String() string {
+	return fmt.Sprint(*s)
 }
 
-func analyzeFile(filePath string, license string, autodate bool) bool {
+func (s *FlagStringSlice) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+func gitOriginNames(cwd, parent string) mapset.Set[string] {
+	set := mapset.NewSet[string]()
+	r, err := git.PlainOpenWithOptions(parent, &git.PlainOpenOptions{EnableDotGitCommonDir: true})
+	if err != nil {
+		log.Errorf("Could not open local git repository")
+		return set
+	}
+	c, err := r.Config()
+	if err != nil {
+		log.Errorf("Unable to read config (%s)", err.Error())
+		set.Append(path.Base(cwd))
+		return set
+	}
+	if c.Remotes != nil && c.Remotes["origin"] != nil {
+		for _, urlString := range c.Remotes["origin"].URLs {
+			split := strings.Split(urlString, "/")
+			lastPath := split[len(split)-1]
+			if strings.HasSuffix(lastPath, ".git") {
+				lastPath = lastPath[0 : len(lastPath)-4]
+			}
+			set.Append(lastPath)
+		}
+	}
+	return set
+}
+
+func allowedTargetNames(filePath string) mapset.Set[string] {
+	set := mapset.NewSet[string]()
+	cwd, _ := os.Getwd()
+	set.Append(path.Base(cwd))
+	parent := path.Dir(filePath)
+	gitPath := parent + "/.git"
+	if _, err := os.Stat(gitPath); err == nil {
+		set = set.Union(gitOriginNames(cwd, parent))
+	}
+	if parent == cwd || parent == "." || parent == filePath {
+		set.Append(path.Base(cwd))
+		return set
+	}
+	set.Append(path.Base(parent))
+	set = set.Union(allowedTargetNames(parent))
+	return set
+}
+
+func analyzeFile(filePath string, license string, autodate bool, owners []string) bool {
 
 	basename := path.Base(filePath)
 
@@ -124,7 +149,7 @@ func analyzeFile(filePath string, license string, autodate bool) bool {
 	lineIndex++
 
 	var foundTargetName = false
-	for _, aTargetName := range allowedTargetNames(filePath) {
+	for _, aTargetName := range allowedTargetNames(filePath).ToSlice() {
 		target = "//  " + aTargetName
 		if lines[lineIndex] == target {
 			foundTargetName = true
@@ -138,8 +163,8 @@ func analyzeFile(filePath string, license string, autodate bool) bool {
 		}
 		log.Warningf("at line %d", lineIndex)
 		log.Warningf("- %s", lines[lineIndex])
-		for _, aTargetName := range allowedTargetNames(filePath) {
-			log.Warningf("+ %s", aTargetName)
+		for _, aTargetName := range allowedTargetNames(filePath).ToSlice() {
+			log.Warningf("+ //  %s", aTargetName)
 		}
 	}
 
@@ -179,7 +204,7 @@ func analyzeFile(filePath string, license string, autodate bool) bool {
 	// license indicator
 	lineIndex++
 	copyrightLine := lines[lineIndex]
-	validCopyright, correctedLine := isCopyrightValid(copyrightLine, license)
+	validCopyright, correctedLine := isCopyrightValid(copyrightLine, license, owners)
 	if validCopyright != Correct {
 		if !fileReported {
 			log.Warningf("%s", filePath)
@@ -234,7 +259,7 @@ func rewriteFileWithCopyright(filePath string, expiredLine string, replaceLine s
 	}
 	f, err := os.Open(filePath)
 	if err != nil {
-		log.Errorf("Could not open " + filePath + " for reading")
+		log.Errorf("Could not open %s for reading", filePath)
 		return
 	}
 
@@ -244,7 +269,7 @@ func rewriteFileWithCopyright(filePath string, expiredLine string, replaceLine s
 		if err == io.EOF {
 			break
 		} else if err != nil {
-			log.Errorf("Error reading  " + filePath)
+			log.Errorf("Error reading %s", filePath)
 			return
 
 		}
@@ -287,45 +312,52 @@ const (
 	Invalid
 )
 
-func isCopyrightValid(theLine string, license string) (CopyrightStatus, string) {
+func isCopyrightValid(theLine string, license string, owners []string) (CopyrightStatus, string) {
 	year, _, _ := time.Now().Date()
 	formattedYear := fmt.Sprintf("%04d", year)
-	singleYearCorrectPattern := "^//  Copyright " + formattedYear + " Karl Kraft. " + license + "(\\.){0,1}$"
-	singleYearExpiredPattern := "^//  Copyright (\\d{4}) Karl Kraft. " + license + "(\\.){0,1}$"
-	rangeCorrectPattern := "^//  Copyright \\d{4}-" + formattedYear + " Karl Kraft. " + license + "(\\.){0,1}$"
-	rangeExpiredPattern := "^//  Copyright (\\d{4})-\\d{4} Karl Kraft. " + license + "(\\.){0,1}$"
+	for _, owner := range owners {
+		singleYearCorrectPattern := "^//  Copyright " + formattedYear + " " + owner + ". " + license + "(\\.){0,1}$"
+		singleYearExpiredPattern := "^//  Copyright (\\d{4}) (" + owner + "). " + license + "(\\.){0,1}$"
+		rangeCorrectPattern := "^//  Copyright \\d{4}-" + formattedYear + " " + owner + ". " + license + "(\\.){0,1}$"
+		rangeExpiredPattern := "^//  Copyright (\\d{4})-\\d{4} (" + owner + "). " + license + "(\\.){0,1}$"
 
-	r, _ := regexp.Compile(singleYearCorrectPattern)
-	if r.MatchString(theLine) {
-		return Correct, ""
+		r, _ := regexp.Compile(singleYearCorrectPattern)
+		if r.MatchString(theLine) {
+			return Correct, ""
+		}
+		r, _ = regexp.Compile(rangeCorrectPattern)
+		if r.MatchString(theLine) {
+			return Correct, ""
+		}
+		r, _ = regexp.Compile(singleYearExpiredPattern)
+		if r.MatchString(theLine) {
+			matches := r.FindStringSubmatch(theLine)
+			return Expired, "//  Copyright " + matches[1] + "-" + formattedYear + " " + owner + ". " + license
+		}
+		r, _ = regexp.Compile(rangeExpiredPattern)
+		if r.MatchString(theLine) {
+			matches := r.FindStringSubmatch(theLine)
+			return Expired, "//  Copyright " + matches[1] + "-" + formattedYear + " " + owner + ". " + license
+		}
 	}
-	r, _ = regexp.Compile(rangeCorrectPattern)
-	if r.MatchString(theLine) {
-		return Correct, ""
-	}
-	r, _ = regexp.Compile(singleYearExpiredPattern)
-	if r.MatchString(theLine) {
-		matches := r.FindStringSubmatch(theLine)
-		return Expired, "//  Copyright " + matches[1] + "-" + formattedYear + " Karl Kraft. " + license
-	}
-	r, _ = regexp.Compile(rangeExpiredPattern)
-	if r.MatchString(theLine) {
-		matches := r.FindStringSubmatch(theLine)
-		return Expired, "//  Copyright " + matches[1] + "-" + formattedYear + " Karl Kraft. " + license
-	}
-
-	return Invalid, "//  Copyright " + formattedYear + " Karl Kraft. " + license
+	return Invalid, "//  Copyright " + formattedYear + " " + owners[0] + ". " + license
 
 }
 
 func main() {
-	log.Printf("Startup %s(%s) Built: %s", version, revision, builtDate)
+	//log.Printf("Startup %s(%s) Built: %s", version, revision, builtDate)
+	var owners FlagStringSlice // will hold all values supplied with -owner
+	flag.Var(&owners, "owner", "Owner for Copyrights")
 	license := flag.String("license", "arr", "License mode (arr,apache)")
 	autodate := flag.Bool("autodate", false, "Auto update copyright lines")
 	infoplist := flag.Bool("infoplist", false, "Scan for Info.plist")
+	repair := flag.Bool("repair", false, "Attempt to repair invalid or missing headers")
 
 	flag.Parse()
-	log.Infof("License is set to %s", *license)
+	if owners == nil || len(owners) == 0 {
+		owners = append(owners, "Karl Kraft")
+	}
+	//log.Infof("License is set to %s", *license)
 	var failed bool
 	var licenseString = "All rights reserved"
 
@@ -333,8 +365,15 @@ func main() {
 		licenseString = "Licensed under Apache License, Version 2.0"
 	}
 	for _, s := range flag.Args() {
-		log.Infof("Reading %s", s)
-		failed = analyzeFile(s, licenseString, *autodate) || failed
+		//log.Infof("Reading %s", s)
+		fileFailed := analyzeFile(s, licenseString, *autodate, owners)
+		if fileFailed && *repair {
+			if repairFile(s, licenseString, owners) {
+				log.Infof("Repaired header for %s", s)
+				fileFailed = analyzeFile(s, licenseString, *autodate, owners)
+			}
+		}
+		failed = fileFailed || failed
 	}
 	if *infoplist {
 		// scan and maybe update
