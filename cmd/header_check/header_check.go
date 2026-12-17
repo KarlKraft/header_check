@@ -10,6 +10,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -35,51 +36,73 @@ func (s *FlagStringSlice) Set(val string) error {
 	return nil
 }
 
-func gitOriginNames(cwd, parent string) mapset.Set[string] {
+func gitOriginNames(cwd, parent string) (mapset.Set[string], *string) {
 	set := mapset.NewSet[string]()
 	r, err := git.PlainOpenWithOptions(parent, &git.PlainOpenOptions{EnableDotGitCommonDir: true})
 	if err != nil {
 		log.Errorf("Could not open local git repository")
-		return set
+		return set, nil
 	}
 	c, err := r.Config()
 	if err != nil {
 		log.Errorf("Unable to read config (%s)", err.Error())
 		set.Append(path.Base(cwd))
-		return set
+		return set, nil
 	}
+	var bestOriginName *string
 	if c.Remotes != nil && c.Remotes["origin"] != nil {
 		for _, urlString := range c.Remotes["origin"].URLs {
 			split := strings.Split(urlString, "/")
 			lastPath := split[len(split)-1]
-			if strings.HasSuffix(lastPath, ".git") {
-				lastPath = lastPath[0 : len(lastPath)-4]
-			}
+			lastPath = strings.TrimSuffix(lastPath, ".git")
 			set.Append(lastPath)
+			if bestOriginName == nil {
+				bestOriginName = &lastPath
+			}
 		}
 	}
-	return set
+	return set, bestOriginName
 }
 
-func allowedTargetNames(filePath string) mapset.Set[string] {
+func allowedTargetNames(filePath string) (mapset.Set[string], *string) {
 	set := mapset.NewSet[string]()
 	cwd, _ := os.Getwd()
 	set.Append(path.Base(cwd))
 	parent := path.Dir(filePath)
 	gitPath := parent + "/.git"
+
+	var originNames mapset.Set[string]
+	var bestOriginName *string
 	if _, err := os.Stat(gitPath); err == nil {
-		set = set.Union(gitOriginNames(cwd, parent))
+		originNames, bestOriginName = gitOriginNames(cwd, parent)
+		set = set.Union(originNames)
 	}
 	if parent == cwd || parent == "." || parent == filePath {
 		set.Append(path.Base(cwd))
-		return set
+		return set, bestOriginName
 	}
 	set.Append(path.Base(parent))
-	set = set.Union(allowedTargetNames(parent))
-	return set
+	var parentNames mapset.Set[string]
+	var anOriginName *string
+	parentNames, anOriginName = allowedTargetNames(parent)
+	if anOriginName != nil {
+		bestOriginName = anOriginName
+		set.Append(*anOriginName)
+	}
+	set = set.Union(parentNames)
+	return set, bestOriginName
 }
 
-func analyzeFile(filePath string, license string, autodate bool, owners []string) bool {
+func logHeaderDiff(repair bool, lineIndex int, actual string, expected string) {
+	if repair {
+		return
+	}
+	log.Warningf("at line %d", lineIndex)
+	log.Warningf("- %s", actual)
+	log.Warningf("+ %s", expected)
+}
+
+func analyzeFile(filePath string, license string, autodate bool, owners []string, repair bool) bool {
 
 	basename := path.Base(filePath)
 
@@ -87,11 +110,13 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer file.Close()
 
 	buffer := make([]byte, 1024)
 	numberRead, err := file.Read(buffer)
-	if err != nil && err != io.EOF {
+	if closeErr := file.Close(); closeErr != nil {
+		log.Warningf("Could not close %s: %s", filePath, closeErr)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
 		log.Errorf("Could not open for reading: %s", filePath)
 		log.Fatal(err)
 	}
@@ -108,8 +133,8 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 	minLines := 7
 
 	if basename == "Package.swift" {
-		minLines = minLines + 2
-		lineIndex = lineIndex + 2
+		minLines += 2
+		lineIndex += 2
 	}
 	if len(lines) < minLines {
 		log.Warningf("%s", filePath)
@@ -127,9 +152,7 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 			log.Warningf("%s", filePath)
 			fileReported = true
 		}
-		log.Warningf("at line %d", lineIndex)
-		log.Warningf("- %s", lines[lineIndex])
-		log.Warningf("+ %s", target)
+		logHeaderDiff(repair, lineIndex, lines[lineIndex], target)
 	}
 
 	// 1 - name of file
@@ -140,16 +163,17 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 			log.Warningf("%s", filePath)
 			fileReported = true
 		}
-		log.Warningf("at line %d", lineIndex)
-		log.Warningf("- %s", lines[lineIndex])
-		log.Warningf("+ %s", target)
+		logHeaderDiff(repair, lineIndex, lines[lineIndex], target)
 	}
 
 	// 2 - target name
 	lineIndex++
 
 	var foundTargetName = false
-	for _, aTargetName := range allowedTargetNames(filePath).ToSlice() {
+	var targets mapset.Set[string]
+	var defaultTarget *string
+	targets, defaultTarget = allowedTargetNames(filePath)
+	for _, aTargetName := range targets.ToSlice() {
 		target = "//  " + aTargetName
 		if lines[lineIndex] == target {
 			foundTargetName = true
@@ -161,11 +185,10 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 			log.Warningf("%s", filePath)
 			fileReported = true
 		}
-		log.Warningf("at line %d", lineIndex)
-		log.Warningf("- %s", lines[lineIndex])
-		for _, aTargetName := range allowedTargetNames(filePath).ToSlice() {
-			log.Warningf("+ //  %s", aTargetName)
+		if defaultTarget != nil {
+			target = "//  " + *defaultTarget
 		}
+		logHeaderDiff(repair, lineIndex, lines[lineIndex], target)
 	}
 
 	// 3 - blank line
@@ -176,9 +199,7 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 			log.Warningf("%s", filePath)
 			fileReported = true
 		}
-		log.Warningf("at line %d", lineIndex)
-		log.Warningf("- %s", lines[lineIndex])
-		log.Warningf("+ %s", target)
+		logHeaderDiff(repair, lineIndex, lines[lineIndex], target)
 	}
 
 	// 4 - Create by First Last on 01/01/01
@@ -193,9 +214,7 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 			log.Warningf("%s", filePath)
 			fileReported = true
 		}
-		log.Warningf("at line %d", lineIndex)
-		log.Warningf("- %s", lines[lineIndex])
-		log.Warningf("+ %s", pattern)
+		logHeaderDiff(repair, lineIndex, lines[lineIndex], pattern)
 	}
 
 	// 5 - Copyright and License
@@ -210,9 +229,7 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 			log.Warningf("%s", filePath)
 			fileReported = true
 		}
-		log.Warningf("at line %d", lineIndex)
-		log.Warningf("- %s", lines[lineIndex])
-		log.Warningf("+ %s", correctedLine)
+		logHeaderDiff(repair, lineIndex, lines[lineIndex], correctedLine)
 	}
 
 	// 6 - blank line
@@ -223,9 +240,7 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 			log.Warningf("%s", filePath)
 			fileReported = true
 		}
-		log.Warningf("at line %d", lineIndex)
-		log.Warningf("- %s", lines[lineIndex])
-		log.Warningf("+ %s", target)
+		logHeaderDiff(repair, lineIndex, lines[lineIndex], target)
 	}
 
 	// 7 - empty line
@@ -236,9 +251,7 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 			log.Warningf("%s", filePath)
 			fileReported = true
 		}
-		log.Warningf("at line %d", lineIndex)
-		log.Warningf("- %s", lines[lineIndex])
-		log.Warningf("+ %s", target)
+		logHeaderDiff(repair, lineIndex, lines[lineIndex], target)
 	}
 
 	if autodate && validCopyright == Expired {
@@ -249,8 +262,8 @@ func analyzeFile(filePath string, license string, autodate bool, owners []string
 }
 
 func rewriteFileWithCopyright(filePath string, expiredLine string, replaceLine string) {
-	expiredLine = expiredLine + "\n"
-	replaceLine = replaceLine + "\n"
+	expiredLine += "\n"
+	replaceLine += "\n"
 	dir := path.Dir(filePath)
 	output, err := os.CreateTemp(dir, "_header_check_*.tmp")
 	if err != nil {
@@ -345,42 +358,38 @@ func isCopyrightValid(theLine string, license string, owners []string) (Copyrigh
 }
 
 func main() {
-	//log.Printf("Startup %s(%s) Built: %s", version, revision, builtDate)
 	var owners FlagStringSlice // will hold all values supplied with -owner
 	flag.Var(&owners, "owner", "Owner for Copyrights")
 	license := flag.String("license", "arr", "License mode (arr,apache)")
 	autodate := flag.Bool("autodate", false, "Auto update copyright lines")
-	infoplist := flag.Bool("infoplist", false, "Scan for Info.plist")
 	repair := flag.Bool("repair", false, "Attempt to repair invalid or missing headers")
 
 	flag.Parse()
-	if owners == nil || len(owners) == 0 {
+	if len(owners) == 0 {
 		owners = append(owners, "Karl Kraft")
 	}
-	//log.Infof("License is set to %s", *license)
+	// log.Infof("License is set to %s", *license)
 	var failed bool
+	var repaired bool
 	var licenseString = "All rights reserved"
 
 	if *license == "apache" {
 		licenseString = "Licensed under Apache License, Version 2.0"
 	}
 	for _, s := range flag.Args() {
-		//log.Infof("Reading %s", s)
-		fileFailed := analyzeFile(s, licenseString, *autodate, owners)
+		// log.Infof("Reading %s", s)
+		fileFailed := analyzeFile(s, licenseString, *autodate, owners, *repair)
 		if fileFailed && *repair {
 			if repairFile(s, licenseString, owners) {
+				repaired = true
 				log.Infof("Repaired header for %s", s)
-				fileFailed = analyzeFile(s, licenseString, *autodate, owners)
+				fileFailed = analyzeFile(s, licenseString, *autodate, owners, false)
 			}
 		}
-		failed = fileFailed || failed
-	}
-	if *infoplist {
-		// scan and maybe update
+		failed = fileFailed || failed || repaired
 	}
 	if failed {
 		os.Exit(-1)
-	} else {
-		os.Exit(0)
 	}
+	os.Exit(0)
 }
